@@ -1,0 +1,16 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Model weights
+*.pt
+
+# Videos
+*.mp4
+
+# Data and experiment outputs
+data/
+runs/
+
+# Environment variables / secrets
+.env
