@@ -14,3 +14,8 @@ runs/
 
 # Environment variables / secrets
 .env
+
+# Local test / run artefacts
+work/
+input/
+.pytest_cache/

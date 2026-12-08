@@ -1,0 +1,45 @@
+"""Shared helpers: load the newest notebook version and execute its library cells without Kaggle data."""
+import json
+import os
+import re
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("MPLBACKEND", "Agg")
+REPO = Path(__file__).resolve().parents[1]
+
+
+def notebook_path():
+    if os.environ.get("NOTEBOOK"):
+        return Path(os.environ["NOTEBOOK"])
+    nbs = sorted((REPO / "notebooks").glob("traffic_analytics_v*.ipynb"),
+                 key=lambda p: int(re.search(r"_v(\d+)\.ipynb$", p.name).group(1)))
+    assert nbs, "no notebooks/traffic_analytics_v*.ipynb"
+    return nbs[-1]
+
+
+def cells_with_tag(nb, tag):
+    return ["".join(c["source"]) for c in nb["cells"]
+            if c["cell_type"] == "code" and tag in c.get("metadata", {}).get("tags", [])]
+
+
+@pytest.fixture(scope="session")
+def nb():
+    return json.loads(notebook_path().read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="session")
+def lib(nb, tmp_path_factory):
+    """Namespace with the config, core, camera-config and MOG2 cells executed (no ultralytics, no datasets)."""
+    import yaml
+    work = tmp_path_factory.mktemp("work")
+    for d in ["cache", "configs", "outputs"]:
+        (work / d).mkdir()
+    ns = {"__name__": "nb_lib", "WORK": work, "yaml": yaml}
+    for tag in ["config", "core", "camcfg", "mog2"]:
+        src = cells_with_tag(nb, tag)
+        assert src, f"no cell tagged {tag!r}"
+        for s in src:
+            exec(compile(s, f"<{tag}>", "exec"), ns)
+    return ns
