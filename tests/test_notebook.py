@@ -37,3 +37,22 @@ def test_kaggle_paths_and_flags(nb):
     assert 'yolo_weights="yolov8s.pt"' in src
     assert "np.asfarray" not in src and "iou_matrix(" not in src      # NumPy-2 pitfalls
     assert ".itertuples(" not in src                                   # renames the "class" column
+
+
+def test_unattended_run_structure(nb):
+    """v2+: PREFLIGHT before any training, guarded Parts C-I, non-interactive, How-to-run box, packaging."""
+    cells = [(c["cell_type"], "".join(c["source"]), c.get("metadata", {}).get("tags", [])) for c in nb["cells"]]
+    code = "\n".join(s for t, s, _ in cells if t == "code")
+    assert "How to run" in cells[0][1] and "Save & Run All (Commit)" in cells[0][1] and "restore_pack.zip" in cells[0][1]
+    assert re.search(r"^PREFLIGHT = True", code, re.M)
+    for bad in ["plt.show(", "input(", "ipywidgets", "interact("]:
+        assert bad not in code, bad
+    heads = [s.splitlines()[0] for t, s, _ in cells if t == "markdown" and s]
+    assert heads.index(next(h for h in heads if h.startswith("## PREFLIGHT"))) < heads.index(next(h for h in heads if h.startswith("## Part A")))
+    pre = next(i for i, (_, _, tg) in enumerate(cells) if "preflight" in tg)
+    assert all(i > pre for i, (_, s, _) in enumerate(cells) if "m.train(" in s)            # no training before the PREFLIGHT
+    for p in "CDEFGHI":
+        assert re.search(rf'run_part\("{p}", ', code), f"Part {p} is not guarded"
+    assert code.count('part("A", required=True)') == 6 and code.count('part("B", required=True)') == 3
+    for out in ['"summary.csv"', '"summary.md"', '"results.json"', '"restore_pack"', '"outputs"), "zip"']:
+        assert out in code, out
