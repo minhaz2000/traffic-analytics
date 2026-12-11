@@ -19,6 +19,14 @@ def notebook_path():
     return nbs[-1]
 
 
+def set_restore_from(src, value):
+    """Part 0 source with the RESTORE_FROM default replaced (v3 defaults to the Kaggle restore pack = fast mode)."""
+    line = f"RESTORE_FROM = {None if value is None else str(value)!r}"
+    new, n = re.subn(r"^RESTORE_FROM = .*$", lambda m: line, src, count=1, flags=re.M)
+    assert n == 1, "no RESTORE_FROM line in Part 0"
+    return new
+
+
 def cells_with_tag(nb, tag):
     return ["".join(c["source"]) for c in nb["cells"]
             if c["cell_type"] == "code" and tag in c.get("metadata", {}).get("tags", [])]

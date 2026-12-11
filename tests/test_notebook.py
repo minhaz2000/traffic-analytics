@@ -32,7 +32,7 @@ def test_kaggle_paths_and_flags(nb):
               "/kaggle/input/datasets/mmrminhaz/ua-detrac",
               "/kaggle/input/datasets/mmrminhaz/vs13-dataset"]:
         assert p in src
-    assert re.search(r"^RESTORE_FROM = None", src, re.M)
+    assert re.search(r'^RESTORE_FROM = "/kaggle/input/datasets/mmrminhaz/traffic-restore-pack"', src, re.M)   # v3: fast mode
     assert 'mask_ignore_in_train=False' in src
     assert 'yolo_weights="yolov8s.pt"' in src
     assert "np.asfarray" not in src and "iou_matrix(" not in src      # NumPy-2 pitfalls
@@ -43,8 +43,12 @@ def test_unattended_run_structure(nb):
     """v2+: PREFLIGHT before any training, guarded Parts C-I, non-interactive, How-to-run box, packaging."""
     cells = [(c["cell_type"], "".join(c["source"]), c.get("metadata", {}).get("tags", [])) for c in nb["cells"]]
     code = "\n".join(s for t, s, _ in cells if t == "code")
-    assert "How to run" in cells[0][1] and "Save & Run All (Commit)" in cells[0][1] and "restore_pack.zip" in cells[0][1]
-    assert re.search(r"^PREFLIGHT = True", code, re.M)
+    head = cells[0][1]
+    assert "How to run" in head and "Save & Run All (Commit)" in head and "restore_pack.zip" in head
+    for inp in ["traffic-restore-pack", "ua-detrac", "vs13-dataset", "dhakaai"]:                  # v3: four inputs
+        assert inp in head, inp
+    assert "FAST MODE" in head and "RESTORE_FROM = None" in head
+    assert re.search(r"^PREFLIGHT = not FAST_MODE", code, re.M)                   # v3: on in a full run, off in fast mode
     for bad in ["plt.show(", "input(", "ipywidgets", "interact("]:
         assert bad not in code, bad
     heads = [s.splitlines()[0] for t, s, _ in cells if t == "markdown" and s]

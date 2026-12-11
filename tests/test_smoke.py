@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from conftest import REPO
+from conftest import REPO, set_restore_from
 
 W, H, FPS = 960, 540, 25
 
@@ -88,6 +88,14 @@ def test_tracker_counter_and_mot(lib):
     assert (tab.direction != "").sum() == 4
     car1 = tab.loc[tab.direction == "down"].mean_speed_kmh.min()
     assert 15 < car1 < 30                                          # 4 px/frame * 25 fps * 0.06 m/px = 21.6 km/h
+
+
+def test_counting_accuracy_is_clipped_and_skips_zero_truth(lib):
+    acc, summ = lib["counting_accuracy"], lib["counting_summary"]
+    assert acc(25, 10) == 0.0 and acc(8, 10) == 0.8 and acc(12, 10) == 0.8 and np.isnan(acc(3, 0))
+    s = summ([25, 8, 3], [10, 10, 0])                       # v2 would have averaged -0.5 and 0.8
+    assert s["acc_mean"] == pytest.approx(0.4) and s["n_seqs"] == 2 and s["n_zero_true"] == 1
+    assert s["total_pred"] == 36 and s["total_true"] == 20 and s["acc_total"] == pytest.approx(0.2)
 
 
 def test_ignore_regions(lib):
@@ -234,9 +242,7 @@ def test_project_config_and_camera_yaml(lib, tmp_path):
 def _run_part0(nb, restore_from, cwd):
     src = next("".join(c["source"]) for c in nb["cells"]
                if c["cell_type"] == "code" and "".join(c["source"]).startswith("# [0.2]"))
-    assert "RESTORE_FROM = None" in src
-    if restore_from is not None:
-        src = src.replace("RESTORE_FROM = None", f"RESTORE_FROM = {str(restore_from)!r}", 1)
+    src = set_restore_from(src, restore_from)
     ns = dict(os=os, json=json, shutil=shutil, tempfile=tempfile, random=random, np=np, Path=Path, HAS_CUDA=False)
     old = os.getcwd()
     os.chdir(cwd)

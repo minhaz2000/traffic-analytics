@@ -35,6 +35,8 @@ If a path does not exist, the notebook searches `/kaggle/input` recursively.
 
 ## How to run on Kaggle
 
+**v3 and later:** follow the *How to run* box at the top of the newest notebook. By default it runs in **fast mode** from the `mmrminhaz/traffic-restore-pack` dataset (no training; ≈ 1–1.5 h) with four inputs (restore pack, UA-DETRAC, VS13, Dhaka-AI). Set `RESTORE_FROM = None` for a full run from scratch. The steps below describe the full run.
+
 1. Create or open the notebook on Kaggle and upload the newest `notebooks/traffic_analytics_vN.ipynb`.
 2. **Add Input:** attach the three datasets above.
 3. **Settings:** Accelerator **GPU T4**, Internet **on** (for `pip install ultralytics motmetrics` and the COCO `yolov8s.pt`).

@@ -1,5 +1,7 @@
-"""PREFLIGHT path and fault isolation of the full run (Parts B-I, summary, packaging), executed from the notebook's
-own cells on synthetic UA-DETRAC / VS13 data with a fake `ultralytics` module. No Kaggle data, no GPU, no torch."""
+"""PREFLIGHT path, fault isolation of the full run (Parts B-I, summary, packaging) and FAST MODE (restore pack), executed
+from the notebook's own cells on synthetic UA-DETRAC / VS13 / Dhaka-AI data with a fake `ultralytics` module.
+No Kaggle data, no GPU, no torch."""
+import copy
 import json
 import sys
 import types
@@ -10,6 +12,9 @@ import cv2
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
+
+from conftest import set_restore_from
 
 FW, FH, NF = 320, 192, 60                      # synthetic UA-DETRAC frame size and sequence length
 VS13_CARS = {"CitroenC4Picasso": 4.47, "OpelInsignia": 4.83, "Mazda3": 4.46, "Peugeot3008": 4.37, "Peugeot208": 3.96}
@@ -39,6 +44,7 @@ class _Boxes:
 class FakeYOLO:
     """Boxes = connected components of bright pixels. COCO weights (yolov8s.pt) report class 2 (car), others class 0."""
     loaded = []
+    validated = []
 
     def __init__(self, path):
         self.path = str(path)
@@ -60,7 +66,11 @@ class FakeYOLO:
         raise AssertionError("no detector training in tests")
 
     def val(self, **kw):
-        raise AssertionError("no Dhaka-AI evaluation in tests")
+        """fake Dhaka-AI test evaluation (Part A.6): AP@0.5 = 0.6 for every class"""
+        FakeYOLO.validated.append(Path(self.path).name)
+        n = len(yaml.safe_load(Path(kw["data"]).read_text())["names"])
+        box = types.SimpleNamespace(ap_class_index=np.arange(n), ap50=np.full(n, 0.6), map50=0.6)
+        return types.SimpleNamespace(box=box)
 
 
 # ----------------------------------------------------------------------------- synthetic datasets
@@ -68,9 +78,12 @@ def _noise_bg(rng, h, w, level=80):
     return np.clip(level + rng.normal(0, 4, (h, w, 3)), 0, 255).astype(np.uint8)
 
 
-def write_detrac_seq(img_root, xml_dir, name, rng):
-    """3 vehicles: two go down, one goes up through y = 0.6 * FH; an ignore region in the top-left corner."""
+def write_detrac_seq(img_root, xml_dir, name, rng, static=False):
+    """3 vehicles: two go down, one goes up through y = 0.6 * FH; an ignore region in the top-left corner.
+    static=True: one parked car only (no vehicle ever crosses a horizontal line)."""
     specs = [(1, 40, 0.0, 3.0, 34, 22, "car", 1), (2, 150, 0.0, 3.5, 40, 26, "bus", 8), (3, 250, 165.0, -3.0, 30, 20, "van", 4)]
+    if static:
+        specs = [(1, 120, 20.0, 0.0, 34, 22, "car", 1)]
     d = img_root / name
     d.mkdir(parents=True)
     frames_xml = []
@@ -119,17 +132,40 @@ def make_input(root, n_train=4, n_test=4):
         write_detrac_seq(imgs, tr_xml, f"MVI_{20011 + k}", rng)
     for k in range(n_test):
         write_detrac_seq(imgs, te_xml, f"MVI_{39031 + k}", rng)
+    write_detrac_seq(imgs, te_xml, f"MVI_{39031 + n_test}", rng, static=True)        # unseen + no line crossing
     vs = root / "input" / "vs13-dataset"
     for car, L in VS13_CARS.items():
         (vs / car).mkdir(parents=True)
         for spd in (45, 60, 75):
             write_vs13_video(vs / car / f"{car}_{spd}.mp4", spd, L)
-    (root / "input" / "dhaka-dataset").mkdir()                       # present but unused (Part A is not run here)
+    write_dhaka(root / "input" / "dhaka-dataset", rng)                # Part A (fast mode: A1 evaluation only)
+
+
+def write_dhaka(root, rng, n=30):
+    """tiny Pascal-VOC set: 2 classes (rickshaw, bus) so the split / YOLO export / A1 table have real content"""
+    (root / "images").mkdir(parents=True)
+    (root / "annotations").mkdir()
+    for k in range(n):
+        img = _noise_bg(rng, 120, 160)
+        cv2.imwrite(str(root / "images" / f"d{k:03d}.jpg"), img)
+        objs = "".join(f"<object><name>{c}</name><bndbox><xmin>{10 + 30 * j}</xmin><ymin>20</ymin><xmax>{35 + 30 * j}</xmax>"
+                       f"<ymax>60</ymax></bndbox></object>" for j, c in enumerate(["rickshaw"] * 3 + (["bus"] if k % 3 == 0 else [])))
+        (root / "annotations" / f"d{k:03d}.xml").write_text(
+            f"<annotation><filename>d{k:03d}.jpg</filename><size><width>160</width><height>120</height></size>{objs}</annotation>")
 
 
 # ----------------------------------------------------------------------------- notebook runner
 def code_cells(nb):
     return [("".join(c["source"]), c.get("metadata", {}).get("tags", [])) for c in nb["cells"] if c["cell_type"] == "code"]
+
+
+def with_restore(nb, value):
+    """copy of the notebook whose Part 0 has RESTORE_FROM = value"""
+    nb2 = copy.deepcopy(nb)
+    for c in nb2["cells"]:
+        if "paths" in c.get("metadata", {}).get("tags", []):
+            c["source"] = set_restore_from("".join(c["source"]), value)
+    return nb2
 
 
 def run_tags(nb, ns, tags):
@@ -141,22 +177,28 @@ def run_tags(nb, ns, tags):
     assert n, f"no cells tagged {tags}"
 
 
-@pytest.fixture
-def env(nb, tmp_path, monkeypatch):
+def start(nb, tmp_path, monkeypatch, restore_from=None):
     """Part 0 + run control + core + pipeline library executed against synthetic data in tmp_path."""
-    make_input(tmp_path)
+    if not (tmp_path / "input").exists():
+        make_input(tmp_path)
     fake = types.ModuleType("ultralytics")
     fake.YOLO = FakeYOLO
     monkeypatch.setitem(sys.modules, "ultralytics", fake)
     monkeypatch.chdir(tmp_path)
     FakeYOLO.loaded.clear()
+    FakeYOLO.validated.clear()
     ns = {"__name__": "__main__"}
-    run_tags(nb, ns, ["setup", "paths", "config"])
+    run_tags(with_restore(nb, restore_from), ns, ["setup", "paths", "config"])
     assert ns["HAS_CUDA"] is False and ns["CFG"]["device"] == "cpu"
-    assert len(ns["SEQ_DIRS"]) == 8 and ns["CFG"]["vs13_root"] is not None
+    assert len(ns["SEQ_DIRS"]) == 9 and ns["CFG"]["vs13_root"] is not None
     ns["CFG"].update(cpu_bench_frames=8, bench_frames=30)
     run_tags(nb, ns, ["runctl", "core", "camcfg", "pipeline", "mog2"])
     return ns
+
+
+@pytest.fixture
+def env(nb, tmp_path, monkeypatch):
+    return start(nb, tmp_path, monkeypatch)
 
 
 def results(ns):
@@ -167,20 +209,23 @@ def results(ns):
 def test_preflight_runs_parts_B_to_I(nb, env):
     ns = env
     run_tags(nb, ns, ["preflight"])
-    assert ns["PREFLIGHT"] is True
+    assert ns["PREFLIGHT"] is True and ns["FAST_MODE"] is False
     rep = ns["PF_REPORT"]
     assert set(rep["metrics"]) == set("CDEFGHI")
     assert rep["eval_seqs"] == ["MVI_39031", "MVI_39032"] and len(rep["tune_seqs"]) == 2
-    assert rep["vs13_train"] == ["CitroenC4Picasso"] and rep["vs13_test"] == ["Peugeot208"]
+    assert rep["vs13_train"] == ["CitroenC4Picasso", "OpelInsignia"] and rep["vs13_test"] == ["Peugeot208"]
     assert rep["metrics"]["E"]["A2_MOTA"] > 0.5                      # the fake detector is near perfect
     assert np.isfinite(rep["metrics"]["F"]["A4_MAE"])
-    assert rep["metrics"]["I"]["viva_seq"] == "MVI_39032"
+    assert rep["metrics"]["I"]["viva_seq"] == "MVI_39033"           # unseen, most GT crossings (first on ties)
+    assert rep["metrics"]["I"]["true_crossings"] > 0
 
     pf, work = ns["PF_ROOT"], ns["WORK"]
     assert (pf / "preflight_report.json").exists() and (pf / "outputs" / "demo" / "MVI_39031_annotated.mp4").stat().st_size > 1000
     assert (pf / "configs" / "tracker.yaml").exists() and (pf / "configs" / "vs13_calib.yaml").exists()
     assert len(pd.read_csv(pf / "outputs" / "D_tracker_tuning_log.csv")) == 2                  # 2 tuning trials
-    assert sorted(pd.read_csv(pf / "outputs" / "vs13_raw_speeds.csv").vehicle.unique()) == ["CitroenC4Picasso", "Peugeot208"]
+    assert sorted(pd.read_csv(pf / "outputs" / "vs13_speeds_v3.csv").vehicle.unique()) == ["CitroenC4Picasso", "OpelInsignia", "Peugeot208"]
+    assert yaml.safe_load((pf / "configs" / "vs13_calib.yaml").read_text())["estimator"] == "v3"
+    assert len(list((pf / "cache" / "vs13").glob("*.npz"))) == 9                                # 3 cars x 3 videos
     assert any((pf / "cache").glob("dets_yolov8s_*_150.npz")) or any((pf / "cache").glob("dets_yolov8s_*_60.npz"))
     assert (pf / "data" / "detrac_yolo" / "data.yaml").exists()
     # nothing leaks into the full run's folders, the viva line override is undone, the ledger is untouched
@@ -230,7 +275,9 @@ def test_full_run_isolates_a_failing_part_C(nb, env, capsys):
         assert P[p]["status"] == "OK", (p, P[p])
         assert P[p]["wall_min"] >= 0
     assert P["E"]["metrics"]["A2_MOTA"] > 0.5 and P["E"]["metrics"]["A3_BASE"] is None    # baseline columns empty
-    assert P["I"]["metrics"]["viva_seq"] == "MVI_39034"                                     # unseen by Part E
+    assert P["I"]["metrics"]["viva_seq"] == "MVI_39034"                     # unseen by Part E, crossings (39035 has none)
+    cand = pd.read_csv(ns["WORK"] / "outputs" / "I_viva_candidates.csv")
+    assert list(cand.seq) == ["MVI_39034", "MVI_39035"] and list(cand.gt_crossings) == [3, 0]
     assert P["H"]["metrics"]["KAGGLE_CPU_FPS"] > 0 and P["H"]["metrics"]["A5_FPS"] is None  # no GPU here
 
     work = ns["WORK"]
@@ -238,7 +285,8 @@ def test_full_run_isolates_a_failing_part_C(nb, env, capsys):
     res = dict(zip(summ.id + ":" + summ.part, summ.result))
     assert res["F1:C"] == "FAILED-TO-RUN"                                                   # the failed MOG2 baseline
     assert res["A1:A"] == "FAILED-TO-RUN"                                                   # Part A was not run here
-    assert res["A3:E"] in ("PASS", "FAIL")
+    a3 = summ[summ.id == "A3"].set_index("target").result
+    assert a3[">= 0.90"] in ("PASS", "FAIL") and a3["report"] == "REPORTED"              # mean + totals rows
     assert summ.set_index("id").loc["A4", "result"] in ("PASS", "FAIL")
     md = (work / "outputs" / "summary.md").read_text(encoding="utf-8")
     assert "FAILED: RuntimeError: forced failure in Part C" in md and "GPU-hour ledger" in md
@@ -247,7 +295,8 @@ def test_full_run_isolates_a_failing_part_C(nb, env, capsys):
     with zipfile.ZipFile(work / "restore_pack.zip") as z:
         names = set(z.namelist())
     assert {"outputs/detrac_best.pt", "configs/tracker.yaml", "configs/vs13_calib.yaml", "configs/project.yaml",
-            "outputs/vs13_raw_speeds.csv", "report/results.json"} <= names
+            "outputs/vs13_speeds_v3.csv", "report/results.json"} <= names
+    assert any(n.startswith("cache/vs13/") for n in names)
     assert any(n.startswith("cache/dets_detrac_best_") for n in names)
     with zipfile.ZipFile(work / "outputs.zip") as z:
         assert "summary.md" in z.namelist() and "results.json" in z.namelist()
@@ -264,3 +313,64 @@ def test_time_budget_skips_to_summary(nb, env):
     assert P["summary"]["status"] == "OK" and P["package"]["status"] == "OK"
     assert (ns["WORK"] / "restore_pack.zip").exists()
     assert set(pd.read_csv(ns["WORK"] / "outputs" / "summary.csv").query("id in ['A2', 'A3', 'A4']").result) == {"FAILED-TO-RUN"}
+
+
+# ----------------------------------------------------------------------------- v3: fast mode, viva line choice
+def make_restore_pack(root, tracker):
+    """restore_pack.zip as Kaggle unzips it, nested one level deeper than the notebook expects; it carries a stale
+    v2 vs13_calib.yaml and v2 raw speeds that must NOT be restored, and a cache sub-folder that must be"""
+    pack = root / "traffic-restore-pack" / "restore_pack"
+    for d in ["outputs", "configs", "cache/vs13", "report"]:
+        (pack / d).mkdir(parents=True)
+    (pack / "outputs" / "dhaka_best.pt").write_bytes(b"dhaka")
+    (pack / "outputs" / "detrac_best.pt").write_bytes(b"detrac")
+    (pack / "outputs" / "train_ledger.json").write_text(json.dumps({"dhaka_ai": 1.05, "ua_detrac": 0.73}))
+    (pack / "outputs" / "vs13_raw_speeds.csv").write_text("video,vehicle,speed,raw_kmh\n")
+    (pack / "configs" / "tracker.yaml").write_text(yaml.safe_dump(tracker))
+    (pack / "configs" / "vs13_calib.yaml").write_text("mode: scale\na: 9.02\nb: 0.0\n")
+    np.savez_compressed(pack / "cache" / "vs13" / "dummy.npz", x=np.zeros(1))
+    return root / "traffic-restore-pack"
+
+
+def test_fast_mode_skips_training_preflight_and_tuning(nb, tmp_path, monkeypatch):
+    tracker = dict(high=0.5, low=0.1, new=0.6, match_iou=0.3, second_iou=0.5, buffer=30, min_len=3)
+    make_input(tmp_path)
+    pack = make_restore_pack(tmp_path / "input", tracker)
+    ns = start(nb, tmp_path, monkeypatch, restore_from=pack)
+    work = ns["WORK"]
+    assert ns["FAST_MODE"] is True and ns["RESTORED_DHAKA"]
+    assert ns["DETRAC_BEST"].read_bytes() == b"detrac" and (work / "cache" / "vs13" / "dummy.npz").exists()
+    assert not (work / "configs" / "vs13_calib.yaml").exists() and not (work / "outputs" / "vs13_raw_speeds.csv").exists()
+    assert ns["read_ledger"]() == {"dhaka_ai": 1.05, "ua_detrac": 0.73}
+
+    run_tags(nb, ns, ["preflight"])
+    assert ns["PREFLIGHT"] is False and "preflight" not in results(ns)["parts"]
+    ns["CFG"].update(n_tune_seqs=2, n_test_seqs=3, min_test_seqs=3)
+    run_tags(nb, ns, ["part_a", "part_b", "run"])
+    P = results(ns)["parts"]
+    for p in ["A", "B", "C", "D", "E", "F", "G", "H", "I", "summary", "package"]:
+        assert P[p]["status"] == "OK", (p, P[p])
+    assert P["A"]["metrics"]["A1_MAP"] == pytest.approx(0.6) and "trained_hours" not in P["A"]["metrics"]
+    assert "trained_hours" not in P["B"]["metrics"]
+    assert P["D"]["metrics"]["source"] == "reused (fast mode)"
+    assert not (work / "outputs" / "D_tracker_tuning_log.csv").exists()
+    assert yaml.safe_load((work / "configs" / "tracker.yaml").read_text()) == tracker
+    assert yaml.safe_load((work / "configs" / "vs13_calib.yaml").read_text())["estimator"] == "v3"
+    assert ns["read_ledger"]() == {"dhaka_ai": 1.05, "ua_detrac": 0.73}               # nothing trained
+    assert FakeYOLO.validated == ["dhaka_best.pt"]                                    # A1 evaluated again
+    assert results(ns)["run"]["mode"] == "FAST"
+    assert "Mode: FAST" in (work / "outputs" / "summary.md").read_text(encoding="utf-8")
+    assert not (work / "preflight").exists()
+
+
+def test_viva_warns_when_no_vehicle_crosses(nb, env, capsys):
+    ns = env
+    ns["detrac_index"]()
+    ns["DIRS"]["configs"].joinpath("tracker.yaml").write_text(yaml.safe_dump(dict(ns["CFG"]["tracker"])))
+    res = ns["viva"]("MVI_39035", weights="yolov8s.pt", render=False)
+    assert res["n_true"] == 0 and np.isnan(res["count_accuracy"])
+    assert "WARNING: no annotated vehicle crosses this line" in capsys.readouterr().out
+    ctx = ns["make_ctx"]("t", "yolov8s.pt", [], ["MVI_39031"])
+    seq, line, n, k = ns["pick_viva_seq"](ctx)
+    assert seq != "MVI_39035" and n == 3 and k == 4                                   # 39032-39035 considered
+    assert not {"MVI_39032", "MVI_39033", "MVI_39034"} & set(ns["PCFG"]["counting"]["line_overrides"])  # candidates leave no override
