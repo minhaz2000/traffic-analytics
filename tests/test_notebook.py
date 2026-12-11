@@ -60,3 +60,21 @@ def test_unattended_run_structure(nb):
     assert code.count('part("A", required=True)') == 6 and code.count('part("B", required=True)') == 3
     for out in ['"summary.csv"', '"summary.md"', '"results.json"', '"restore_pack"', '"outputs"), "zip"']:
         assert out in code, out
+
+
+def test_final_viva_cell_and_no_mojibake(nb):
+    """final: VIVA cell right after "How to run"; no mis-decoded UTF-8 anywhere in the source (plot labels included)"""
+    cells = [(c["cell_type"], "".join(c["source"]), c.get("metadata", {}).get("tags", [])) for c in nb["cells"]]
+    assert cells[1][0] == "markdown" and cells[1][1].startswith("## VIVA")
+    kind, src, tags = cells[2]
+    assert kind == "code" and "viva_cfg" in tags
+    for v in ["VIVA_SEQ", "VIVA_LINE", "VIVA_VS13"]:
+        assert re.search(rf"^{v} += None", src, re.M), v
+    assert re.search(r"^VIVA_ONLY = False", src, re.M)
+    for _, s, _ in cells:
+        for bad in ["\u00c2", "\u00c3", "\u00e2\u20ac", "\u00e2\u02c6"]:          # Â, Ã, â€, âˆ
+            assert bad not in s, (bad, s[:80])
+    code = "\n".join(s for t, s, _ in cells if t == "code")
+    for call in re.findall(r"(?:set_xlabel|set_ylabel|set_title|label=|text\()[^\n]*", code):
+        assert all(ord(ch) < 128 or ch in "–—·×±−→≥≤°" for ch in call), call
+    assert "laptop_cpu_fps: 2.83" in code

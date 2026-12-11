@@ -27,11 +27,31 @@ DEFAULT_TRACKER = dict(high=0.5, low=0.1, new=0.6, match_iou=0.3, second_iou=0.5
 
 
 def latest_notebook():
+    final = REPO / "notebooks" / "traffic_analytics_final.ipynb"      # the submitted version wins over v1..vN
+    if final.exists():
+        return final
     nbs = sorted((REPO / "notebooks").glob("traffic_analytics_v*.ipynb"),
                  key=lambda p: int(re.search(r"_v(\d+)\.ipynb$", p.name).group(1)))
     if not nbs:
         sys.exit("no notebooks/traffic_analytics_v*.ipynb found; pass --notebook")
     return nbs[-1]
+
+
+def quiet_ultralytics():
+    """drop Ultralytics' repeated "'half' is deprecated" log line (output only; the measurement is unchanged)"""
+    import logging
+    import warnings
+
+    class _DropDeprecated(logging.Filter):
+        def filter(self, record):
+            return "deprecated" not in record.getMessage()
+    try:
+        from ultralytics.utils import LOGGER
+        for h in [LOGGER] + list(LOGGER.handlers):
+            h.addFilter(_DropDeprecated())
+    except Exception:
+        pass
+    warnings.filterwarnings("ignore", message=".*deprecated.*")
 
 
 def load_core(notebook):
@@ -135,6 +155,7 @@ def main(argv=None):
             torch.set_num_threads(a.threads)
         torch_threads = torch.get_num_threads()
         from ultralytics import YOLO
+        quiet_ultralytics()
         model = YOLO(a.weights)
         names = model.names
 

@@ -98,6 +98,21 @@ def test_counting_accuracy_is_clipped_and_skips_zero_truth(lib):
     assert s["total_pred"] == 36 and s["total_true"] == 20 and s["acc_total"] == pytest.approx(0.2)
 
 
+def test_overlay_panel_is_readable_on_bright_frames(lib, tmp_path):
+    img = np.full((120, 200, 3), 255, np.uint8)
+    lib["draw_count_panel"](img, ["car  down:3  up:1"])
+    assert img[2:20, 2:60].mean() < 200                       # darkened panel behind the counts
+    lib["put_label"](img, "car #7", (100, 100))
+    assert img[88:102, 98:150].mean() < 200
+    tracks = {1: dict(frames=[1, 2], boxes=[[10, 10, 40, 30], [12, 12, 42, 32]], cls_name="car")}
+    ev = pd.DataFrame(dict(frame=[2], direction=["down"], **{"class": ["car"]}))
+    paths = []
+    for k in (1, 2):
+        p = tmp_path / f"{k}.jpg"; cv2.imwrite(str(p), np.full((60, 80, 3), 230, np.uint8)); paths.append(p)
+    f = lib["save_annotated_frame"](paths, tracks, ev, dict(mode="line", line=[[0, 30], [80, 30]]), tmp_path / "f.png", ["car"])
+    assert f == 2 and (tmp_path / "f.png").exists()
+
+
 def test_ignore_regions(lib):
     mask, integ = lib["make_ignore"]([[600, 0, 360, 200]], W, H)
     fi = lib["frac_inside"](np.array([[700, 50, 800, 150], [550, 50, 650, 150], [10, 300, 60, 340]]), integ)

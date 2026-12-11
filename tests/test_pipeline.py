@@ -177,8 +177,9 @@ def run_tags(nb, ns, tags):
     assert n, f"no cells tagged {tags}"
 
 
-def start(nb, tmp_path, monkeypatch, restore_from=None):
-    """Part 0 + run control + core + pipeline library executed against synthetic data in tmp_path."""
+def start(nb, tmp_path, monkeypatch, restore_from=None, pre=None):
+    """Part 0 + run control + core + pipeline library executed against synthetic data in tmp_path.
+    pre: variables set before Part 0, as the VIVA cell at the top of the notebook does."""
     if not (tmp_path / "input").exists():
         make_input(tmp_path)
     fake = types.ModuleType("ultralytics")
@@ -187,7 +188,7 @@ def start(nb, tmp_path, monkeypatch, restore_from=None):
     monkeypatch.chdir(tmp_path)
     FakeYOLO.loaded.clear()
     FakeYOLO.validated.clear()
-    ns = {"__name__": "__main__"}
+    ns = {"__name__": "__main__", **(pre or {})}
     run_tags(with_restore(nb, restore_from), ns, ["setup", "paths", "config"])
     assert ns["HAS_CUDA"] is False and ns["CFG"]["device"] == "cpu"
     assert len(ns["SEQ_DIRS"]) == 9 and ns["CFG"]["vs13_root"] is not None
@@ -301,6 +302,23 @@ def test_full_run_isolates_a_failing_part_C(nb, env, capsys):
     with zipfile.ZipFile(work / "outputs.zip") as z:
         assert "summary.md" in z.namelist() and "results.json" in z.namelist()
 
+    # final: no RUNNING rows, laptop A5 row from the config, report assets
+    assert "RUNNING" not in md and "RUNNING" not in set(pd.read_csv(work / "outputs" / "part_times.csv").status)
+    assert not summ.part_status.astype(str).str.contains("RUNNING").any()
+    lap = summ[summ.part == "laptop"].iloc[0]
+    assert lap.value == pytest.approx(2.83) and lap.result == "REPORTED" and "i5-8365U" in lap.metric
+    rep = work / "outputs" / "report"
+    for n in ["final_results_table.md", "final_results_table.csv", "limitations.md", "fig2_counting_line_example.png",
+              "fig3_mot_and_counts.png", "fig4_A4_speed_scatter_and_errors.png", "fig5_vs13_tracks.png", "fig6_mog2_vs_yolo_counts.png"]:
+        assert (rep / n).exists() and (rep / n).stat().st_size > 0, n
+    assert r["parts"]["report"]["metrics"]["missing_figures"] == ["fig1_A1_per_class_AP.png"]       # Part A not run here
+    ft = pd.read_csv(rep / "final_results_table.csv")
+    assert list(ft.columns) == ["id", "metric", "value", "target", "result"] and {"A1", "A2", "A3", "A4", "A5", "F1", "C"} <= set(ft.id)
+    lim = (rep / "limitations.md").read_text(encoding="utf-8")
+    assert "ID switches" in lim and "2.83 FPS" in lim and "over-counts" in lim and "car lengths" in lim.lower()
+    with zipfile.ZipFile(work / "report_assets.zip") as z:
+        assert "limitations.md" in z.namelist() and "fig6_mog2_vs_yolo_counts.png" in z.namelist()
+
 
 def test_time_budget_skips_to_summary(nb, env):
     ns = env
@@ -361,6 +379,7 @@ def test_fast_mode_skips_training_preflight_and_tuning(nb, tmp_path, monkeypatch
     assert results(ns)["run"]["mode"] == "FAST"
     assert "Mode: FAST" in (work / "outputs" / "summary.md").read_text(encoding="utf-8")
     assert not (work / "preflight").exists()
+    assert (work / "outputs" / "report" / "fig1_A1_per_class_AP.png").exists()                    # A1 re-evaluated
 
 
 def test_viva_warns_when_no_vehicle_crosses(nb, env, capsys):
@@ -374,3 +393,38 @@ def test_viva_warns_when_no_vehicle_crosses(nb, env, capsys):
     seq, line, n, k = ns["pick_viva_seq"](ctx)
     assert seq != "MVI_39035" and n == 3 and k == 4                                   # 39032-39035 considered
     assert not {"MVI_39032", "MVI_39033", "MVI_39034"} & set(ns["PCFG"]["counting"]["line_overrides"])  # candidates leave no override
+
+
+# ----------------------------------------------------------------------------- final: VIVA_ONLY session
+def test_viva_only_runs_viva_and_skips_everything_else(nb, tmp_path, monkeypatch, capsys):
+    """the live-viva path: restore pack (v3 calibration) + VIVA cell inputs; a TRAIN-split sequence, a line no vehicle
+    crosses (warning), a VS13 video of a TRAINING car given by file name in another letter case"""
+    tracker = dict(high=0.5, low=0.1, new=0.6, match_iou=0.3, second_iou=0.5, buffer=30, min_len=3)
+    make_input(tmp_path)
+    pack = make_restore_pack(tmp_path / "input", tracker)
+    calib = next(pack.rglob("vs13_calib.yaml"))
+    calib.write_text(yaml.safe_dump(dict(estimator="v3", method="cross", mode="scale", coef={"cross": [1.0, 0.0]})))
+    pre = dict(VIVA_SEQ="MVI_20011", VIVA_LINE=[[0, 5], [320, 5]], VIVA_VS13="CITROENC4PICASSO_45.MP4", VIVA_ONLY=True)
+    ns = start(nb, tmp_path, monkeypatch, restore_from=pack, pre=pre)
+    assert ns["VIVA_ONLY"] is True and (ns["WORK"] / "configs" / "vs13_calib.yaml").exists()    # v3 calibration restored
+    run_tags(nb, ns, ["viva_run", "preflight", "part_a", "part_b", "run"])
+    out = capsys.readouterr().out
+    r = results(ns)
+    assert r["run"]["mode"] == "VIVA_ONLY" and r["parts"]["viva"]["status"] == "OK"
+    assert set(r["parts"]) == {"0", "viva"}                                       # nothing else ran
+    m = r["parts"]["viva"]["metrics"]
+    assert m["viva_seq"] == "MVI_20011" and m["true_crossings"] == 0 and m["count_accuracy"] is None
+    assert "WARNING: no annotated vehicle crosses this line" in out and "TRAINING-split sequence" in out
+    assert "TRAINING car of the VS13 calibration" in out and "elapsed: viva()" in out and "limit 15" in out
+    assert abs(m["vs13_est_kmh"] - 45) / 45 < 0.05 and m["vs13_true_kmh"] == 45
+    v = ns["WORK"] / "outputs"
+    for f in ["viva/MVI_20011_annotated.mp4", "viva/MVI_20011_frame.png", "viva/MVI_20011_tracks.csv", "viva/MVI_20011_mot.csv",
+              "MVI_20011_line.png"]:
+        assert (v / f).exists(), f
+    assert not (v / "summary.md").exists() and not (ns["WORK"] / "restore_pack.zip").exists()
+    assert ns["read_ledger"]() == {"dhaka_ai": 1.05, "ua_detrac": 0.73} and FakeYOLO.validated == []
+
+    # defaults (no inputs): the unseen test sequence with the most crossings and the test car's first video
+    res = ns["run_viva_only"]()
+    assert res["metrics"]["true_crossings"] > 0 and res["metrics"]["viva_seq"].startswith("MVI_390")
+    assert "Peugeot208" in res["metrics"]["vs13_video"]

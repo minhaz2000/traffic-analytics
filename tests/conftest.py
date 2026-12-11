@@ -13,6 +13,9 @@ REPO = Path(__file__).resolve().parents[1]
 def notebook_path():
     if os.environ.get("NOTEBOOK"):
         return Path(os.environ["NOTEBOOK"])
+    final = REPO / "notebooks" / "traffic_analytics_final.ipynb"      # the submitted version wins over v1..vN
+    if final.exists():
+        return final
     nbs = sorted((REPO / "notebooks").glob("traffic_analytics_v*.ipynb"),
                  key=lambda p: int(re.search(r"_v(\d+)\.ipynb$", p.name).group(1)))
     assert nbs, "no notebooks/traffic_analytics_v*.ipynb"
